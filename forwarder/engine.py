@@ -19,6 +19,7 @@ import os
 import uuid
 
 import asyncio
+import inspect
 import logging
 import shutil
 import struct
@@ -31,6 +32,22 @@ from telethon import errors, events, utils
 from telethon.tl import types
 
 from . import tg_compat
+
+# Parallel transfers (desktop-app style) via FastTelethon. If the module is
+# missing or incompatible, the download fallback uses Telethon's
+# single-connection download_media/upload_file so nothing breaks.
+try:
+    from .FastTelethon import ParallelTransferrer, upload_file as ft_upload_file
+    FAST_TRANSFER_AVAILABLE = True
+except Exception:  # noqa: BLE001 - any import problem disables the fast path
+    ParallelTransferrer = None
+    ft_upload_file = None
+    FAST_TRANSFER_AVAILABLE = False
+
+# Parallel transfers pay off only for larger files; below this size the extra
+# connection setup costs more time than it saves.
+PARALLEL_MIN_SIZE = 8 * 1024 * 1024
+
 from .media import (
     GENERAL_TOPIC_ID,
     Batch, build_caption, check_message, classify, file_name, file_size,
@@ -114,8 +131,26 @@ class Forwarder:
         self.source_title = ""
         self.scan_max_id = 0
         self.source_topic_title = ""
+
         self.topics: Optional[TopicResolver] = None
         self._premium: Optional[bool] = None
+        # Parallel transfers via FastTelethon (same mechanism as in TG-Downloader).
+        # DL_CONNECTIONS controls the connections per file; lower it (e.g. 4) if
+        # Telegram answers with flood waits.
+        try:
+            self.parallel_connections = max(1, int(os.environ.get("DL_CONNECTIONS", "6")))
+        except ValueError:
+            self.parallel_connections = 6
+        self._can_fast_transfer = FAST_TRANSFER_AVAILABLE and all(
+            hasattr(self.client, attr)
+            for attr in ("_call", "_get_dc", "_connection", "_init_request"))
+        if self._can_fast_transfer:
+            log.info("FastTelethon loaded: parallel transfers enabled "
+                     "(%d connections per file)", self.parallel_connections)
+        else:
+            self.parallel_connections = 1
+            log.warning("FastTelethon not loaded: download fallback uses one connection "
+                        "- add forwarder/FastTelethon.py to enable parallel transfers")
 
     # ---- setup
     @property
@@ -499,7 +534,11 @@ class Forwarder:
 
     async def _upload_one(self, m, path: str, thumb, progress) -> "_Upload":
         kind = classify(m) or "doc"
-        handle = await self.client.upload_file(path, progress_callback=progress)
+        if self._can_fast_transfer and os.path.getsize(path) >= PARALLEL_MIN_SIZE:
+            with open(path, "rb") as fh:      # FastTelethon needs a real file object
+                handle = await ft_upload_file(self.client, fh, progress_callback=progress)
+        else:
+            handle = await self.client.upload_file(path, progress_callback=progress)
         if kind == "photo":
             return _Upload(handle, kind, Path(path).name)
         thumb_handle = None
@@ -511,6 +550,38 @@ class Forwarder:
         attrs, mime = self._upload_attributes(m, path, kind, thumb)
         return _Upload(handle, kind, Path(path).name, mime, attrs, thumb_handle)
 
+    @staticmethod
+    def _download_name(m) -> str:
+        """Filename that Telethon's download_media would pick for this message."""
+        doc = getattr(m, "document", None)
+        for attr in getattr(doc, "attributes", None) or []:
+            if isinstance(attr, types.DocumentAttributeFilename) and attr.file_name:
+                return attr.file_name
+        return "unknown" + (getattr(doc, "ext", None) or "")
+
+    async def _download_media(self, m, tmp_dir: Path) -> str:
+        """One media file into tmp_dir: large documents via FastTelethon (several
+        parallel connections), everything else via Telethon's download_media."""
+        progress = self.state.progress_callback("Download")
+        doc = getattr(m, "document", None)
+        if self._can_fast_transfer and doc is not None \
+                and (getattr(doc, "size", 0) or 0) >= PARALLEL_MIN_SIZE:
+            target = tmp_dir / self._download_name(m)
+            dc_id, location = utils.get_input_location(doc)
+            transferrer = ParallelTransferrer(self.client, dc_id)
+            with open(target, "wb") as fh:
+                async for chunk in transferrer.download(location, doc.size,
+                                                        connection_count=self.parallel_connections):
+                    fh.write(chunk)
+                    r = progress(fh.tell(), doc.size)
+                    if inspect.isawaitable(r):
+                        await r
+            return str(target)
+        path = await self.client.download_media(m, file=str(tmp_dir) + "/", progress_callback=progress)
+        if not path:
+            raise RuntimeError(f"Download failed (message {m.id})")
+        return path
+
     async def _reupload(self, batch: Batch, topic: Optional[int]) -> List[int]:
         premium = await self._is_premium()
         for m in batch.messages:          # check before downloading (saves time and space)
@@ -521,10 +592,7 @@ class Forwarder:
             paths, thumbs = [], []
             for i, m in enumerate(batch.messages, 1):
                 self.state.update(status=f"Downloading ({i}/{len(batch.messages)}) ...")
-                path = await self.client.download_media(
-                    m, file=str(tmp) + "/", progress_callback=self.state.progress_callback("Download"))
-                if not path:
-                    raise RuntimeError(f"Download failed (message {m.id})")
+                path = await self._download_media(m, tmp)
                 if os.path.exists(path):
                     check_upload_size(os.path.getsize(path), premium, file_name(m))
                 paths.append(path)
