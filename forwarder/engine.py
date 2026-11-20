@@ -164,7 +164,23 @@ class Forwarder:
         self.source_key = str(utils.get_peer_id(self.source))
         self.target_key = str(utils.get_peer_id(self.target))
         if self.source_key == self.target_key:
-            raise ValueError("Source and target are identical")
+            is_forum = bool(getattr(self.source, "forum", False))
+            src_topic = self.settings.source_topic_id
+            tgt_topic = self.settings.target_topic_id
+            mode = self.settings.topic_mode
+
+            same_group_valid = (
+                is_forum
+                and mode == "fixed"
+                and src_topic is not None
+                and tgt_topic is not None
+                and src_topic != tgt_topic
+            )
+            if not same_group_valid:
+                raise ValueError(
+                    "Source and target are identical. Same-group forwarding requires a forum group, "
+                    "TOPIC_MODE='fixed', and distinct source and target topics."
+                )
         self.source_title = utils.get_display_name(self.source) or self.source_key
         topic = self.settings.source_topic_id
         if topic is not None:
