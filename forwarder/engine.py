@@ -16,6 +16,7 @@ Sending strategy:
 from __future__ import annotations
 
 import os
+import re
 import uuid
 
 import asyncio
@@ -70,6 +71,19 @@ _PROTECTED_ERRORS = tuple(
                 getattr(errors, "FileReferenceExpiredError", None)) if e
 )
 _FILE_REF_EXPIRED = getattr(errors, "FileReferenceExpiredError", None) or type("_Never", (Exception,), {})
+# Telegram reports the album item index (FILE_REFERENCE_0_EXPIRED, FILE_REFERENCE_3_EXPIRED ...)
+# for SendMultiMediaRequest. Telethon has no class for these variants and raises a plain
+# BadRequestError, so they have to be recognised by their message.
+_FILE_REF_EXPIRED_RE = re.compile(r"^FILE_REFERENCE_(?:\d+_)?EXPIRED$")
+
+
+def is_file_ref_expired(exc: BaseException) -> bool:
+    """True for FILE_REFERENCE_EXPIRED and its indexed album variants (FILE_REFERENCE_<n>_EXPIRED)."""
+    if isinstance(exc, _FILE_REF_EXPIRED):
+        return True
+    if isinstance(exc, errors.RPCError):
+        return bool(_FILE_REF_EXPIRED_RE.match(str(getattr(exc, "message", "") or "")))
+    return False
 
 
 class RetryExhausted(RuntimeError):
@@ -433,7 +447,9 @@ class Forwarder:
             return await self._send(batch, topic, refetched=True)
         try:
             return await self._send(batch, topic)
-        except _FILE_REF_EXPIRED:
+        except Exception as exc:  # noqa: BLE001 - only expired file references are handled here
+            if not is_file_ref_expired(exc):
+                raise
             refetch["done"] = True
             await self._refetch(batch)
             log.info("File reference expired for %s - refetched message(s), retrying once", label)
@@ -464,8 +480,11 @@ class Forwarder:
                         self.client, self.source, self.target, batch.ids,
                         top_msg_id=topic, drop_author=self.settings.hide_sender)
                 return await self._copy(batch, topic)
-            except _PROTECTED_ERRORS as exc:
-                if isinstance(exc, _FILE_REF_EXPIRED) and not refetched:
+            except Exception as exc:  # noqa: BLE001 - only protection/stale-reference errors fall back
+                expired = is_file_ref_expired(exc)
+                if not (expired or isinstance(exc, _PROTECTED_ERRORS)):
+                    raise
+                if expired and not refetched:
                     raise                   # stale message object -> re-fetch first (_send_refetching)
                 log.info("Direct sending not possible (%s) - using download fallback", type(exc).__name__)
                 protected = True
