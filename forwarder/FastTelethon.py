@@ -208,25 +208,47 @@ class ParallelTransferrer:
         connection_count = connection_count or self._get_connection_count(file_size)
         part_size = (part_size_kb or utils.get_appropriated_part_size(file_size)) * 1024
         part_count = math.ceil(file_size / part_size)
+
         log.debug("Starting parallel download: "
                   f"{connection_count} {part_size} {part_count} {file!s}")
-        await self._init_download(connection_count, file, part_count, part_size)
 
-        part = 0
-        while part < part_count:
-            tasks = []
-            for sender in self.senders:
-                tasks.append(self.loop.create_task(sender.next()))
-            for task in tasks:
-                data = await task
-                if not data:
-                    break
-                yield data
-                part += 1
-                log.debug(f"Part {part} downloaded")
+        try:
+            await self._init_download(connection_count, file, part_count, part_size)
 
-        log.debug("Parallel download finished, cleaning up connections")
-        await self._cleanup()
+            part = 0
+            while part < part_count:
+                tasks = [
+                    self.loop.create_task(sender.next())
+                    for sender in self.senders
+                ]
+
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                error = next(
+                    (result for result in results if isinstance(result, BaseException)),
+                    None,
+                )
+                if error is not None:
+                    raise error
+
+                for data in results:
+                    if not data:
+                        raise RuntimeError(
+                            f"Unexpected empty part during parallel download "
+                            f"(part {part + 1}/{part_count})"
+                        )
+                    yield data
+                    part += 1
+
+            log.debug("Parallel download finished")
+        finally:
+            # Disconnect every sender even if a request fails or the consumer
+            # stops iterating the generator early.
+            if self.senders:
+                senders, self.senders = self.senders, None
+                await asyncio.gather(
+                    *(sender.disconnect() for sender in senders),
+                    return_exceptions=True,
+                )
 
 
 parallel_transfer_locks: DefaultDict[int, asyncio.Lock] = defaultdict(lambda: asyncio.Lock())

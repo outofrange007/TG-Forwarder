@@ -595,24 +595,63 @@ class Forwarder:
         return "unknown" + (getattr(doc, "ext", None) or "")
 
     async def _download_media(self, m, tmp_dir: Path) -> str:
-        """One media file into tmp_dir: large documents via FastTelethon (several
-        parallel connections), everything else via Telethon's download_media."""
+        """Download one media file; fall back to Telethon if FastTelethon fails."""
         progress = self.state.progress_callback("Download")
         doc = getattr(m, "document", None)
-        if self._can_fast_transfer and doc is not None \
-                and (getattr(doc, "size", 0) or 0) >= PARALLEL_MIN_SIZE:
+
+        if (
+            self._can_fast_transfer
+            and doc is not None
+            and (getattr(doc, "size", 0) or 0) >= PARALLEL_MIN_SIZE
+        ):
             target = tmp_dir / self._download_name(m)
             dc_id, location = utils.get_input_location(doc)
             transferrer = ParallelTransferrer(self.client, dc_id)
-            with open(target, "wb") as fh:
-                async for chunk in transferrer.download(location, doc.size,
-                                                        connection_count=self.parallel_connections):
-                    fh.write(chunk)
-                    r = progress(fh.tell(), doc.size)
-                    if inspect.isawaitable(r):
-                        await r
-            return str(target)
-        path = await self.client.download_media(m, file=str(tmp_dir) + "/", progress_callback=progress)
+
+            try:
+                with open(target, "wb") as fh:
+                    async for chunk in transferrer.download(
+                        location,
+                        doc.size,
+                        connection_count=self.parallel_connections,
+                    ):
+                        fh.write(chunk)
+                        result = progress(fh.tell(), doc.size)
+                        if inspect.isawaitable(result):
+                            await result
+
+                # Do not upload a truncated file if the parallel transfer ended
+                # without returning all bytes.
+                actual_size = target.stat().st_size
+                if actual_size != doc.size:
+                    raise RuntimeError(
+                        f"Incomplete parallel download for message {m.id}: "
+                        f"expected {doc.size} bytes, got {actual_size}"
+                    )
+
+                return str(target)
+
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "FastTelethon download failed for message %s "
+                    "(%s: %s); retrying with Telethon download_media",
+                    m.id,
+                    type(exc).__name__,
+                    exc,
+                )
+                self.state.log(
+                    f"Parallel download failed for {self._download_name(m)}; "
+                    "retrying with standard Telegram download",
+                    "warn",
+                )
+                target.unlink(missing_ok=True)
+
+        # Telethon handles Telegram DC migration in its normal download path.
+        path = await self.client.download_media(
+            m,
+            file=str(tmp_dir) + "/",
+            progress_callback=progress,
+        )
         if not path:
             raise RuntimeError(f"Download failed (message {m.id})")
         return path
